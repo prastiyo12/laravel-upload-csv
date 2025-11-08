@@ -26,91 +26,63 @@ class ProcessProductCsv implements ShouldQueue
 
     public function handle(): void
     {
-        Log::info("JOB STARTED: upload_id={$this->uploadId}");
-
         $upload = Upload::find($this->uploadId);
-        if (!$upload) {
-            Log::warning("JOB SKIPPED: Upload not found: {$this->uploadId}");
-            return;
-        }
+        if (!$upload) return;
 
         $upload->update(['status' => 'processing']);
-        $path = storage_path('app/'.$upload->stored_path);
 
-        $csv = Reader::createFromPath($path, 'r');
-        $csv->setHeaderOffset(0);
-        $records = (new Statement())->process($csv);
+        $path = storage_path("app/{$upload->stored_path}");
 
-        $processed = 0; $failed = 0; $batch = [];
+        $csv = fopen($path, 'r');
 
-        foreach ($records as $row) {
-            try {
+        $headers = fgetcsv($csv);
+        $batch = [];
+        $processed = 0;
+        $failed = 0;
 
-                $clean = [];
-                foreach ($row as $k => $v) {
-                    $v = $v !== null ? iconv('UTF-8','UTF-8//IGNORE',$v) : null;
-                    $clean[$k] = trim((string)$v);
-                }
+        while (($row = fgetcsv($csv)) !== false) {
 
+            $clean = [];
+            foreach ($headers as $i => $header) {
+                $value = $row[$i] ?? null;
+                $value = $value !== null ? iconv("UTF-8", "UTF-8//IGNORE", $value) : null;
+                $clean[$header] = trim($value);
+            }
 
-                $normalize = function ($header) {
-                    $h = strtolower(trim($header));
-                    $h = str_replace([' ', '-', '#'], ['', '_', '#'], $h);
-                    return match (true) {
-                        str_contains($h,'unique')   => 'UNIQUE_KEY',
-                        str_contains($h,'title')    => 'PRODUCT_TITLE',
-                        str_contains($h,'desc')     => 'PRODUCT_DESCRIPTION',
-                        str_contains($h,'style')    => 'STYLE#',
-                        str_contains($h,'mainframe')=> 'SANMAR_MAINFRAME_COLOR',
-                        str_contains($h,'size')     => 'SIZE',
-                        str_contains($h,'color')    => 'COLOR_NAME',
-                        str_contains($h,'price')    => 'PIECE_PRICE',
-                        default => strtoupper($header),
-                    };
-                };
+            $batch[] = [
+                'unique_key' => $clean['UNIQUE_KEY'] ?? null,
+                'product_title' => $clean['PRODUCT_TITLE'] ?? null,
+                'product_description' => $clean['PRODUCT_DESCRIPTION'] ?? null,
+                'style' => $clean['STYLE#'] ?? null,
+                'sanmar_mainframe_color' => $clean['SANMAR_MAINFRAME_COLOR'] ?? null,
+                'size' => $clean['SIZE'] ?? null,
+                'color_name' => $clean['COLOR_NAME'] ?? null,
+                'piece_price' => is_numeric($clean['PIECE_PRICE'] ?? null) ? $clean['PIECE_PRICE'] : null,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ];
 
-                $get = function ($key) use ($clean,$normalize) {
-                    foreach ($clean as $header => $value) {
-                        if ($normalize($header) === $key) return $value;
-                    }
-                    return null;
-                };
-
-                $batch[] = [
-                    'unique_key'             => (string)$get('UNIQUE_KEY'),
-                    'product_title'          => $get('PRODUCT_TITLE'),
-                    'product_description'    => $get('PRODUCT_DESCRIPTION'),
-                    'style'                  => $get('STYLE#'),
-                    'sanmar_mainframe_color' => $get('SANMAR_MAINFRAME_COLOR'),
-                    'size'                   => $get('SIZE'),
-                    'color_name'             => $get('COLOR_NAME'),
-                    'piece_price'            => is_numeric($get('PIECE_PRICE')) ? $get('PIECE_PRICE') : null,
-                    'created_at'             => now(),
-                    'updated_at'             => now(),
-                ];
-
-                if (count($batch) >= $this->batchSize) {
-                    $processed += $this->commitBatch($batch);
-                    $batch = [];
-                }
-            } catch (Throwable $e) {
-                $failed++;
-                Log::error("ROW FAILED: ".$e->getMessage());
+            if (count($batch) >= 1000) {
+                Product::upsert($batch, ['unique_key']);
+                $processed += count($batch);
+                $batch = [];
             }
         }
 
-        if ($batch) {
-            $processed += $this->commitBatch($batch);
+        if (count($batch)) {
+            Product::upsert($batch, ['unique_key']);
+            $processed += count($batch);
         }
+
+        fclose($csv);
 
         $upload->update([
             'status' => 'completed',
             'processed_rows' => $processed,
             'failed_rows' => $failed,
         ]);
-
-        Log::info("JOB COMPLETED: upload_id={$this->uploadId}, total={$processed}, failed={$failed}");
     }
+
 
     private function commitBatch(array $rows): int
     {
